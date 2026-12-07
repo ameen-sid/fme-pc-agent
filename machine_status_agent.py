@@ -330,6 +330,7 @@ class LogStateTracker:
         self.last_heartbeat_at: str | None = None
         self.last_event: str = "Initialized"
         self.last_log_dt: datetime | None = None
+        self._last_crimp_dt: datetime | None = None
         self.detected_data_dir: Path | None = None
         self.crimp_times: deque[datetime] = deque()
 
@@ -446,15 +447,22 @@ class LogStateTracker:
             self.last_event = "Link Online"
         elif "cfmReceiveMessage : 103" in body or "cfmReceiveMessage: 103" in body:
             ev_dt = ts_dt or datetime.now()
-            ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
-            if not self.current_date or ev_prod_date == self.current_date:
-                self.production_count_today += 1
-                self.shift_totals[ev_shift]["production_count"] += 1
+            is_teach = self.state_code in (5, 6)
+            is_duplicate_side = (
+                self._last_crimp_dt is not None
+                and 0 <= (ev_dt - self._last_crimp_dt).total_seconds() < 0.30
+            )
+            if not is_teach and not is_duplicate_side:
+                self._last_crimp_dt = ev_dt
+                ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
+                if not self.current_date or ev_prod_date == self.current_date:
+                    self.production_count_today += 1
+                    self.shift_totals[ev_shift]["production_count"] += 1
+                if ts_dt:
+                    self.crimp_times.append(ts_dt)
+                    self._prune_crimps()
             if ts_str:
                 self.last_crimp_at = ts_str
-            if ts_dt:
-                self.crimp_times.append(ts_dt)
-                self._prune_crimps()
             self.cfm_connected = True
         elif "cfmReceiveMessage : 107" in body or "cfmReceiveMessage: 107" in body:
             if ts_str:
@@ -477,6 +485,7 @@ class LogStateTracker:
         self.production_count_today = 0
         self.accumulated_run_sec_today = 0.0
         self.run_started_at = None
+        self._last_crimp_dt = None
         self.crimp_times.clear()
         self.file_offsets.clear()
         self.shift_totals = {
