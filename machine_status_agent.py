@@ -251,6 +251,70 @@ class CfmDataReader:
                     totals[sid] += by_prod_date[prod_date_str].get(sid, 0)
         return totals
 
+    def _read_wave_error_timestamps(self, wav_path: Path, file_date_str: str) -> list[datetime]:
+        """Return list of error event datetimes from a wave file."""
+        events: list[datetime] = []
+        if not wav_path.exists():
+            return events
+        try:
+            data = wav_path.read_bytes()
+            file_dt = datetime.strptime(file_date_str, "%Y%m%d")
+        except (OSError, ValueError):
+            return events
+
+        n_records = len(data) // WAVE_RECORD_SIZE
+        for i in range(n_records):
+            rec = data[i * WAVE_RECORD_SIZE : (i + 1) * WAVE_RECORD_SIZE]
+            if rec[0:10] != WAVE_DATA_TAG:
+                continue
+            if rec[19] == 0:
+                continue
+            ts_ms = struct.unpack_from("<I", rec, 14)[0]
+            events.append(file_dt + timedelta(milliseconds=ts_ms))
+        return events
+
+    def get_shift_unique_error_wires(self, prod_date_str: str) -> dict[str, int]:
+        """Count unique NG wire cycles per shift, deduplicating R+F errors within 300ms."""
+        totals = {"A": 0, "B": 0, "C": 0}
+        try:
+            base_dt = datetime.strptime(prod_date_str, "%Y%m%d")
+        except ValueError:
+            return totals
+        next_date_str = (base_dt + timedelta(days=1)).strftime("%Y%m%d")
+
+        sigs = []
+        raw_events: list[datetime] = []
+        for side in ("R", "F"):
+            for fdate in (prod_date_str, next_date_str):
+                wav_path = self.data_dir / f"{side}Wav_{fdate}.dat"
+                sig = self._file_sig(wav_path)
+                sigs.append(sig)
+                cache_key = f"err_ts_{side}_{fdate}"
+                if cache_key not in self._cache or self._cache[cache_key][0] != sig:
+                    self._cache[cache_key] = (sig, self._read_wave_error_timestamps(wav_path, fdate))
+                raw_events.extend(self._cache[cache_key][1])
+
+        agg_key = f"unique_ng_{prod_date_str}"
+        agg_sig = tuple(sigs)
+        if agg_key in self._cache and self._cache[agg_key][0] == agg_sig:
+            return dict(self._cache[agg_key][1])
+
+        prod_events: list[tuple[datetime, str]] = []
+        for ev_dt in sorted(raw_events):
+            ev_prod, ev_shift = get_prod_date_and_shift(ev_dt)
+            if ev_prod == prod_date_str:
+                prod_events.append((ev_dt, ev_shift))
+
+        last_ng_dt: datetime | None = None
+        for ev_dt, ev_shift in prod_events:
+            if last_ng_dt is not None and 0 <= (ev_dt - last_ng_dt).total_seconds() < 0.30:
+                continue
+            last_ng_dt = ev_dt
+            totals[ev_shift] += 1
+
+        self._cache[agg_key] = (agg_sig, dict(totals))
+        return totals
+
     def _read_txt_stats(self, txt_path: Path) -> dict[str, Any]:
         stats: dict[str, Any] = {
             "reference": None,
@@ -599,9 +663,13 @@ def build_payload(
     shifts = tracker.get_shift_totals(now=runtime_ref)
     shift_err_f = cfm_reader.get_shift_error_counts("F", date_str)
     shift_err_r = cfm_reader.get_shift_error_counts("R", date_str)
+    shift_ng_wires = cfm_reader.get_shift_unique_error_wires(date_str)
     for sid in ("A", "B", "C"):
         shifts[sid]["cfm_error_f"] = shift_err_f.get(sid, 0)
         shifts[sid]["cfm_error_r"] = shift_err_r.get(sid, 0)
+        shifts[sid]["production_count"] = max(
+            0, shifts[sid]["production_count"] - shift_ng_wires.get(sid, 0)
+        )
 
     runtime_sec = round(sum(s["runtime_seconds"] for s in shifts.values()), 1)
     cal_date = now_dt.strftime("%Y%m%d")
