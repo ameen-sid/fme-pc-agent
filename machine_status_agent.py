@@ -62,6 +62,7 @@ def is_process_running(process_name: str) -> bool:
             text=True,
             timeout=3,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         output = result.stdout.strip().lower()
         return process_name.lower() in output and "no tasks" not in output
